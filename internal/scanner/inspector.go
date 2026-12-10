@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 )
 
@@ -52,12 +51,7 @@ func ScanDirectory(ctx context.Context, sourceDir string, workers int) ([]Scanne
 
 	// 2. Enqueue non-hidden, completed files
 	for _, entry := range entries {
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		// Skip incomplete browser downloads
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if ext == ".crdownload" || ext == ".part" || ext == ".tmp" {
+		if entry.IsDir() || ShouldIgnore(entry.Name()) {
 			continue
 		}
 		jobs <- filepath.Join(sourceDir, entry.Name())
