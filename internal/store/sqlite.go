@@ -55,7 +55,10 @@ func NewStore(dbPath string) (*Store, error) {
 		category TEXT NOT NULL,
 		is_user_modified BOOLEAN DEFAULT 0,
 		status TEXT DEFAULT 'ACTIVE'
-	);`
+	);
+	
+	CREATE INDEX IF NOT EXISTS idx_source_dir_sha256
+	ON source_files(source_dir, sha256);`
 
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
