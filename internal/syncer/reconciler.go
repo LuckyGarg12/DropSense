@@ -18,11 +18,17 @@ type Reconciler struct {
 	store *store.Store
 }
 
+// DBTX is satisfied by both *sql.DB and *sql.Tx.
+type DBTX interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 func NewReconciler(s *store.Store) *Reconciler {
 	return &Reconciler{store: s}
 }
 
-// Sync is now a clean orchestrator that executes the three reconciliation phases
 func (r *Reconciler) Sync(ctx context.Context, sourceDir, viewDir string) error {
 	absSource, err := filepath.Abs(sourceDir)
 	if err != nil {
@@ -36,16 +42,51 @@ func (r *Reconciler) Sync(ctx context.Context, sourceDir, viewDir string) error 
 		return err
 	}
 
-	if err := r.reconcileSources(ctx, absSource); err != nil {
+	// 1. Pre-scan OUTSIDE the transaction (avoids holding a DB write lock while hashing)
+	cachedSources, err := r.loadDBSources(r.store.DB(), absSource)
+	if err != nil {
+		return fmt.Errorf("failed to load metadata cache: %w", err)
+	}
+	cacheByFileID := make(map[string]scanner.CachedMeta, len(cachedSources))
+	for _, rec := range cachedSources {
+		if rec.FileID != "" && rec.ModTime != 0 {
+			cacheByFileID[rec.FileID] = scanner.CachedMeta{
+				FileID:   rec.FileID,
+				Size:     rec.FileSize,
+				ModTime:  rec.ModTime,
+				SHA256:   rec.SHA256,
+				MimeType: rec.MimeType,
+			}
+		}
+	}
+
+	diskFiles, err := scanner.ScanDirectory(ctx, absSource, 4, cacheByFileID)
+	if err != nil {
+		return fmt.Errorf("failed to scan source directory: %w", err)
+	}
+
+	// 2. Begin atomic SQLite transaction for all state mutations
+	tx, err := r.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	// Safe no-op if tx.Commit() succeeds; rolls back automatically on any early error return
+	defer tx.Rollback()
+
+	if err := r.reconcileSources(tx, absSource, diskFiles); err != nil {
 		return fmt.Errorf("failed to reconcile sources: %w", err)
 	}
 
-	if err := r.reconcileUserEdits(absSource, absView); err != nil {
+	if err := r.reconcileUserEdits(tx, absSource, absView); err != nil {
 		return fmt.Errorf("failed to reconcile user edits: %w", err)
 	}
 
-	if err := r.materializeNewLinks(absSource, absView); err != nil {
+	if err := r.materializeNewLinks(tx, absSource, absView); err != nil {
 		return fmt.Errorf("failed to materialize links: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit reconciliation transaction: %w", err)
 	}
 
 	return nil
@@ -54,20 +95,29 @@ func (r *Reconciler) Sync(ctx context.Context, sourceDir, viewDir string) error 
 // =========================================================================
 // PHASE 1: Scan Physical Source Folder & Reconcile Source Renames/Deletions
 // =========================================================================
-func (r *Reconciler) reconcileSources(ctx context.Context, absSource string) error {
-	diskFiles, err := scanner.ScanDirectory(ctx, absSource, 4)
+func (r *Reconciler) reconcileSources(q DBTX, absSource string, diskFiles []scanner.ScannedFile) error {
+	dbSources, err := r.loadDBSources(q, absSource)
 	if err != nil {
 		return err
+	}
+
+	// Build fast-path cache keyed by OS FileID
+	cacheByFileID := make(map[string]scanner.CachedMeta, len(dbSources))
+	for _, rec := range dbSources {
+		if rec.FileID != "" && rec.ModTime != 0 {
+			cacheByFileID[rec.FileID] = scanner.CachedMeta{
+				FileID:   rec.FileID,
+				Size:     rec.FileSize,
+				ModTime:  rec.ModTime,
+				SHA256:   rec.SHA256,
+				MimeType: rec.MimeType,
+			}
+		}
 	}
 
 	diskByPath := make(map[string]scanner.ScannedFile, len(diskFiles))
 	for _, f := range diskFiles {
 		diskByPath[f.Path] = f
-	}
-
-	dbSources, err := r.loadDBSources(absSource)
-	if err != nil {
-		return err
 	}
 
 	var missingDBSources []store.SourceRecord
@@ -76,7 +126,7 @@ func (r *Reconciler) reconcileSources(ctx context.Context, absSource string) err
 	for _, dbRec := range dbSources {
 		if diskFile, exists := diskByPath[dbRec.SourcePath]; exists {
 			seenDiskPaths[dbRec.SourcePath] = true
-			if err := r.syncModifiedSource(dbRec, diskFile); err != nil {
+			if err := r.syncModifiedSource(q, dbRec, diskFile); err != nil {
 				return err
 			}
 		} else {
@@ -108,7 +158,7 @@ func (r *Reconciler) reconcileSources(ctx context.Context, absSource string) err
 		if matchedIdx >= 0 {
 			matched := missingDBSources[matchedIdx]
 			missingDBSources = append(missingDBSources[:matchedIdx], missingDBSources[matchedIdx+1:]...)
-			if err := r.healRenamedSource(matched.ID, diskFile); err != nil {
+			if err := r.healRenamedSource(q, matched.ID, diskFile); err != nil {
 				return err
 			}
 		} else {
@@ -129,14 +179,14 @@ func (r *Reconciler) reconcileSources(ctx context.Context, absSource string) err
 		if matchedIdx >= 0 {
 			matched := missingDBSources[matchedIdx]
 			missingDBSources = append(missingDBSources[:matchedIdx], missingDBSources[matchedIdx+1:]...)
-			if err := r.healRenamedSource(matched.ID, diskFile); err != nil {
+			if err := r.healRenamedSource(q, matched.ID, diskFile); err != nil {
 				return err
 			}
 		} else {
 			// Brand new file (could be unique or a duplicate copy)
-			if _, err := r.store.DB().Exec(
-				`INSERT INTO source_files (source_dir, file_id, source_path, sha256, mime_type, file_size) VALUES (?, ?, ?, ?, ?, ?)`,
-				absSource, diskFile.FileID, diskFile.Path, diskFile.SHA256, diskFile.MimeType, diskFile.Size,
+			if _, err := q.Exec(
+				`INSERT INTO source_files (source_dir, file_id, source_path, sha256, mime_type, file_size, mod_time) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				absSource, diskFile.FileID, diskFile.Path, diskFile.SHA256, diskFile.MimeType, diskFile.Size, diskFile.ModTime,
 			); err != nil {
 				return err
 			}
@@ -151,7 +201,7 @@ func (r *Reconciler) reconcileSources(ctx context.Context, absSource string) err
 
 	// Process deletions with automatic primary-to-backup failover
 	for _, deleted := range missingDBSources {
-		if err := r.handleDeletedSource(deleted, missingIDs); err != nil {
+		if err := r.handleDeletedSource(q, deleted, missingIDs); err != nil {
 			return err
 		}
 	}
@@ -162,7 +212,7 @@ func (r *Reconciler) reconcileSources(ctx context.Context, absSource string) err
 // =========================================================================
 // PHASE 2: Scan Logical View (~/DropSense) & Detect User Edits to Symlinks
 // =========================================================================
-func (r *Reconciler) reconcileUserEdits(absSource, absView string) error {
+func (r *Reconciler) reconcileUserEdits(q DBTX, absSource, absView string) error {
 	diskLinksByTarget := make(map[string]string)
 
 	_ = filepath.WalkDir(absView, func(path string, d fs.DirEntry, err error) error {
@@ -181,7 +231,7 @@ func (r *Reconciler) reconcileUserEdits(absSource, absView string) error {
 		return nil
 	})
 
-	dbLinks, err := r.loadDBLinks(absSource)
+	dbLinks, err := r.loadDBLinks(q, absSource)
 	if err != nil {
 		return err
 	}
@@ -190,7 +240,7 @@ func (r *Reconciler) reconcileUserEdits(absSource, absView string) error {
 		if linkRec.Status == "REMOVED_BY_USER" {
 			if actualLinkPath, exists := diskLinksByTarget[linkRec.SourcePath]; exists {
 				cat := filepath.Base(filepath.Dir(actualLinkPath))
-				_, _ = r.store.DB().Exec(`UPDATE virtual_links SET link_path=?, category=?, is_user_modified=1, status='ACTIVE' WHERE id=?`, actualLinkPath, cat, linkRec.ID)
+				_, _ = q.Exec(`UPDATE virtual_links SET link_path=?, category=?, is_user_modified=1, status='ACTIVE' WHERE id=?`, actualLinkPath, cat, linkRec.ID)
 			}
 			continue
 		}
@@ -198,11 +248,11 @@ func (r *Reconciler) reconcileUserEdits(absSource, absView string) error {
 		actualLinkPath, existsOnDisk := diskLinksByTarget[linkRec.SourcePath]
 		if !existsOnDisk {
 			fmt.Printf("[USER EDIT] User removed symlink from view: %s\n", filepath.Base(linkRec.LinkPath))
-			_, _ = r.store.DB().Exec(`UPDATE virtual_links SET status = 'REMOVED_BY_USER' WHERE id = ?`, linkRec.ID)
+			_, _ = q.Exec(`UPDATE virtual_links SET status = 'REMOVED_BY_USER' WHERE id = ?`, linkRec.ID)
 		} else if actualLinkPath != linkRec.LinkPath {
 			newCat := filepath.Base(filepath.Dir(actualLinkPath))
 			fmt.Printf("[USER EDIT] User moved symlink to: %s/%s\n", newCat, filepath.Base(actualLinkPath))
-			_, _ = r.store.DB().Exec(
+			_, _ = q.Exec(
 				`UPDATE virtual_links SET link_path = ?, category = ?, is_user_modified = 1 WHERE id = ?`,
 				actualLinkPath, newCat, linkRec.ID,
 			)
@@ -215,8 +265,8 @@ func (r *Reconciler) reconcileUserEdits(absSource, absView string) error {
 // =========================================================================
 // PHASE 3: Create Symlinks for Unorganized Source Files
 // =========================================================================
-func (r *Reconciler) materializeNewLinks(absSource, absView string) error {
-	unlinkedSources, err := r.loadUnlinkedSources(absSource)
+func (r *Reconciler) materializeNewLinks(q DBTX, absSource, absView string) error {
+	unlinkedSources, err := r.loadUnlinkedSources(q, absSource)
 	if err != nil {
 		return err
 	}
@@ -241,7 +291,7 @@ func (r *Reconciler) materializeNewLinks(absSource, absView string) error {
 			return fmt.Errorf("failed to create symlink %s: %w", destLinkPath, err)
 		}
 
-		if _, err := r.store.DB().Exec(
+		if _, err := q.Exec(
 			`INSERT INTO virtual_links (source_file_id, link_path, category, is_user_modified, status) VALUES (?, ?, ?, 0, 'ACTIVE')`,
 			src.ID, destLinkPath, category,
 		); err != nil {
@@ -253,9 +303,9 @@ func (r *Reconciler) materializeNewLinks(absSource, absView string) error {
 	return nil
 }
 
-func (r *Reconciler) repointExistingLink(sourceID int64, newSourcePath string) error {
+func (r *Reconciler) repointExistingLink(q DBTX, sourceID int64, newSourcePath string) error {
 	var oldLinkPath, status string
-	err := r.store.DB().QueryRow(
+	err := q.QueryRow(
 		`SELECT link_path, status FROM virtual_links WHERE source_file_id = ?`,
 		sourceID,
 	).Scan(&oldLinkPath, &status)
@@ -288,7 +338,7 @@ func (r *Reconciler) repointExistingLink(sourceID int64, newSourcePath string) e
 	}
 
 	// 4. Update link_path in SQLite so Phase 2 sees the updated state
-	if _, err := r.store.DB().Exec(
+	if _, err := q.Exec(
 		`UPDATE virtual_links SET link_path = ? WHERE source_file_id = ?`,
 		newLinkPath, sourceID,
 	); err != nil {
@@ -299,43 +349,28 @@ func (r *Reconciler) repointExistingLink(sourceID int64, newSourcePath string) e
 	return nil
 }
 
-func resolveCollision(dir, filename string) string {
-	ext := filepath.Ext(filename)
-	base := strings.TrimSuffix(filename, ext)
-	candidate := filepath.Join(dir, filename)
-
-	counter := 1
-	for {
-		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
-			return candidate
-		}
-		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, counter, ext))
-		counter++
-	}
-}
-
-func (r *Reconciler) healRenamedSource(sourceID int64, diskFile scanner.ScannedFile) error {
+func (r *Reconciler) healRenamedSource(q DBTX, sourceID int64, diskFile scanner.ScannedFile) error {
 	fmt.Printf("[HEAL] Source file renamed: -> %s\n", filepath.Base(diskFile.Path))
-	if _, err := r.store.DB().Exec(
-		`UPDATE source_files SET source_path = ?, file_id = ?, file_size = ? WHERE id = ?`,
-		diskFile.Path, diskFile.FileID, diskFile.Size, sourceID,
+	if _, err := q.Exec(
+		`UPDATE source_files SET source_path = ?, file_id = ?, file_size = ?, mod_time = ? WHERE id = ?`,
+		diskFile.Path, diskFile.FileID, diskFile.Size, diskFile.ModTime, sourceID,
 	); err != nil {
 		return err
 	}
-	return r.repointExistingLink(sourceID, diskFile.Path)
+	return r.repointExistingLink(q, sourceID, diskFile.Path)
 }
 
-func (r *Reconciler) handleDeletedSource(deleted store.SourceRecord, missingIDs map[int64]bool) error {
+func (r *Reconciler) handleDeletedSource(q DBTX, deleted store.SourceRecord, missingIDs map[int64]bool) error {
 	var linkID int64
 	var linkPath, status string
-	err := r.store.DB().QueryRow(
+	err := q.QueryRow(
 		`SELECT id, link_path, status FROM virtual_links WHERE source_file_id = ?`,
 		deleted.ID,
 	).Scan(&linkID, &linkPath, &status)
 
 	if err == sql.ErrNoRows {
 		// Deleted file was a hidden duplicate copy; remove its DB record only
-		_, err = r.store.DB().Exec(`DELETE FROM source_files WHERE id = ?`, deleted.ID)
+		_, err = q.Exec(`DELETE FROM source_files WHERE id = ?`, deleted.ID)
 		return err
 	}
 	if err != nil {
@@ -343,14 +378,14 @@ func (r *Reconciler) handleDeletedSource(deleted store.SourceRecord, missingIDs 
 	}
 
 	// Deleted file was the primary; search for a surviving backup with the same SHA-256
-	backupID, backupPath, err := r.findSurvivingDuplicate(deleted.SourceDir, deleted.SHA256, missingIDs)
+	backupID, backupPath, err := r.findSurvivingDuplicate(q, deleted.SourceDir, deleted.SHA256, missingIDs)
 	if err != nil {
 		return err
 	}
 
 	if backupID > 0 {
 		// 1. Transfer ownership BEFORE deleting the old primary to prevent ON DELETE CASCADE
-		if _, err := r.store.DB().Exec(
+		if _, err := q.Exec(
 			`UPDATE virtual_links SET source_file_id = ? WHERE id = ?`,
 			backupID, linkID,
 		); err != nil {
@@ -358,12 +393,12 @@ func (r *Reconciler) handleDeletedSource(deleted store.SourceRecord, missingIDs 
 		}
 
 		// 2. Repoint & rename the active symlink to match the newly promoted backup
-		if err := r.repointExistingLink(backupID, backupPath); err != nil {
+		if err := r.repointExistingLink(q, backupID, backupPath); err != nil {
 			return err
 		}
 
 		// 3. Delete the old primary row
-		if _, err := r.store.DB().Exec(`DELETE FROM source_files WHERE id = ?`, deleted.ID); err != nil {
+		if _, err := q.Exec(`DELETE FROM source_files WHERE id = ?`, deleted.ID); err != nil {
 			return err
 		}
 
@@ -376,12 +411,12 @@ func (r *Reconciler) handleDeletedSource(deleted store.SourceRecord, missingIDs 
 		_ = os.Remove(linkPath)
 		fmt.Printf("[PRUNE] Source deleted, removed symlink: %s\n", filepath.Base(linkPath))
 	}
-	_, err = r.store.DB().Exec(`DELETE FROM source_files WHERE id = ?`, deleted.ID)
+	_, err = q.Exec(`DELETE FROM source_files WHERE id = ?`, deleted.ID)
 	return err
 }
 
-func (r *Reconciler) findSurvivingDuplicate(sourceDir, sha256 string, missingIDs map[int64]bool) (int64, string, error) {
-	rows, err := r.store.DB().Query(
+func (r *Reconciler) findSurvivingDuplicate(q DBTX, sourceDir, sha256 string, missingIDs map[int64]bool) (int64, string, error) {
+	rows, err := q.Query(
 		`SELECT id, source_path FROM source_files WHERE source_dir = ? AND sha256 = ? ORDER BY id ASC`,
 		sourceDir, sha256,
 	)
@@ -406,8 +441,10 @@ func (r *Reconciler) findSurvivingDuplicate(sourceDir, sha256 string, missingIDs
 	return 0, "", nil
 }
 
-func (r *Reconciler) loadDBSources(sourceDir string) ([]store.SourceRecord, error) {
-	rows, err := r.store.DB().Query(`SELECT id, source_dir, file_id, source_path, sha256, mime_type, file_size FROM source_files WHERE source_dir = ?`, sourceDir)
+func (r *Reconciler) loadDBSources(q DBTX, sourceDir string) ([]store.SourceRecord, error) {
+	rows, err := q.Query(
+		`SELECT id, source_dir, file_id, source_path, sha256, mime_type, file_size, mod_time
+		 FROM source_files WHERE source_dir = ?`, sourceDir)
 	if err != nil {
 		return nil, err
 	}
@@ -416,22 +453,19 @@ func (r *Reconciler) loadDBSources(sourceDir string) ([]store.SourceRecord, erro
 	var res []store.SourceRecord
 	for rows.Next() {
 		var s store.SourceRecord
-		if err := rows.Scan(&s.ID, &s.SourceDir, &s.FileID, &s.SourcePath, &s.SHA256, &s.MimeType, &s.FileSize); err != nil {
+		if err := rows.Scan(&s.ID, &s.SourceDir, &s.FileID, &s.SourcePath, &s.SHA256, &s.MimeType, &s.FileSize, &s.ModTime); err != nil {
 			return nil, err
 		}
 		res = append(res, s)
 	}
-
-	// Final check to ensure the loop didn't exit due to a network/DB error
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-
 	return res, nil
 }
 
-func (r *Reconciler) loadDBLinks(sourceDir string) ([]store.LinkRecord, error) {
-	rows, err := r.store.DB().Query(`
+func (r *Reconciler) loadDBLinks(q DBTX, sourceDir string) ([]store.LinkRecord, error) {
+	rows, err := q.Query(`
 		SELECT v.id, v.source_file_id, s.source_path, v.link_path, v.category, v.is_user_modified, v.status
 		FROM virtual_links v
 		JOIN source_files s ON s.id = v.source_file_id
@@ -457,8 +491,8 @@ func (r *Reconciler) loadDBLinks(sourceDir string) ([]store.LinkRecord, error) {
 	return res, nil
 }
 
-func (r *Reconciler) loadUnlinkedSources(sourceDir string) ([]store.SourceRecord, error) {
-	rows, err := r.store.DB().Query(`
+func (r *Reconciler) loadUnlinkedSources(q DBTX, sourceDir string) ([]store.SourceRecord, error) {
+	rows, err := q.Query(`
 		SELECT s.id, s.source_dir, s.file_id, s.source_path, s.sha256, s.mime_type, s.file_size
 		FROM source_files s
 		WHERE s.source_dir = ?
@@ -489,21 +523,22 @@ func (r *Reconciler) loadUnlinkedSources(sourceDir string) ([]store.SourceRecord
 	return res, nil
 }
 
-func (r *Reconciler) syncModifiedSource(dbRec store.SourceRecord, diskFile scanner.ScannedFile) error {
+func (r *Reconciler) syncModifiedSource(q DBTX, dbRec store.SourceRecord, diskFile scanner.ScannedFile) error {
 	contentChanged := dbRec.SHA256 != diskFile.SHA256
 	metaChanged := dbRec.FileID != diskFile.FileID ||
 		dbRec.FileSize != diskFile.Size ||
-		dbRec.MimeType != diskFile.MimeType
+		dbRec.MimeType != diskFile.MimeType ||
+		dbRec.ModTime != diskFile.ModTime
 
 	if !contentChanged && !metaChanged {
 		return nil
 	}
 
-	if _, err := r.store.DB().Exec(
+	if _, err := q.Exec(
 		`UPDATE source_files
-		 SET file_id = ?, sha256 = ?, mime_type = ?, file_size = ?
+		 SET file_id = ?, sha256 = ?, mime_type = ?, file_size = ?, mod_time = ?
 		 WHERE id = ?`,
-		diskFile.FileID, diskFile.SHA256, diskFile.MimeType, diskFile.Size, dbRec.ID,
+		diskFile.FileID, diskFile.SHA256, diskFile.MimeType, diskFile.Size, diskFile.ModTime, dbRec.ID,
 	); err != nil {
 		return fmt.Errorf("failed to update modified source %s: %w", diskFile.Path, err)
 	}
@@ -512,4 +547,19 @@ func (r *Reconciler) syncModifiedSource(dbRec store.SourceRecord, diskFile scann
 		fmt.Printf("[MODIFIED] Content updated, refreshed SHA-256: %s\n", filepath.Base(diskFile.Path))
 	}
 	return nil
+}
+
+func resolveCollision(dir, filename string) string {
+	ext := filepath.Ext(filename)
+	base := strings.TrimSuffix(filename, ext)
+	candidate := filepath.Join(dir, filename)
+
+	counter := 1
+	for {
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, counter, ext))
+		counter++
+	}
 }
