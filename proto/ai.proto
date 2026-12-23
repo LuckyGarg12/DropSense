@@ -1,0 +1,21 @@
+syntax = "proto3";
+package dropsense.ai.v1;
+option go_package="github.com/LuckyGarg12/dropsense/internal/pb";
+service AIService {
+ rpc AnalyzeFile(File) returns (Analysis);
+ rpc EmbedQuery(Query) returns (Vector);
+ rpc ProposeRoutes(Query) returns (Proposals);
+
+ rpc GenerateFolderProfile(Query) returns (Profile);
+ rpc AnswerQuestion(Query) returns (stream Token);
+}
+message File { string path=1; string sha=2; }
+message Query { string text=1; repeated string passages=2; }
+message Token { string text=1; }
+message Vector { repeated float values=1; string model=2; }
+message Chunk { string content=1; string location=2; Vector vector=3; }
+message Analysis { string summary=1; repeated string tags=2; repeated Chunk chunks=3; bool partial=4; string model=5; }
+message Profile { string description=1; repeated string aliases=2; Vector vector=3; }
+message Route { string parent=1; string topic=2; bool shared=3; }
+message Proposals { string document_type=1; string purpose=2; repeated Route routes=3; }
+

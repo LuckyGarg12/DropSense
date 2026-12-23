@@ -88,6 +88,10 @@ func NewStore(dbPath string) (*Store, error) {
 			return nil, err
 		}
 	}
+	if err := migrateAI(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
 }
 

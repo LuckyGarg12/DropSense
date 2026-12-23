@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/LuckyGarg12/dropsense/internal/rules"
 	"github.com/LuckyGarg12/dropsense/internal/scanner"
@@ -15,6 +16,7 @@ import (
 )
 
 type Reconciler struct {
+	mu    sync.Mutex
 	store *store.Store
 }
 
@@ -30,6 +32,8 @@ func NewReconciler(s *store.Store) *Reconciler {
 }
 
 func (r *Reconciler) Sync(ctx context.Context, sourceDir, viewDir string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	absSource, err := filepath.Abs(sourceDir)
 	if err != nil {
 		return err
@@ -73,6 +77,9 @@ func (r *Reconciler) Sync(ctx context.Context, sourceDir, viewDir string) error 
 	// Safe no-op if tx.Commit() succeeds; rolls back automatically on any early error return
 	defer tx.Rollback()
 
+	if err := recoverMoves(tx, absView); err != nil {
+		return err
+	}
 	if err := r.reconcileSources(tx, absSource, diskFiles); err != nil {
 		return fmt.Errorf("failed to reconcile sources: %w", err)
 	}
@@ -158,6 +165,9 @@ func (r *Reconciler) reconcileSources(q DBTX, absSource string, diskFiles []scan
 		if matchedIdx >= 0 {
 			matched := missingDBSources[matchedIdx]
 			missingDBSources = append(missingDBSources[:matchedIdx], missingDBSources[matchedIdx+1:]...)
+			if err := r.syncModifiedSource(q, matched, diskFile); err != nil {
+				return err
+			}
 			if err := r.healRenamedSource(q, matched.ID, diskFile); err != nil {
 				return err
 			}
@@ -179,6 +189,9 @@ func (r *Reconciler) reconcileSources(q DBTX, absSource string, diskFiles []scan
 		if matchedIdx >= 0 {
 			matched := missingDBSources[matchedIdx]
 			missingDBSources = append(missingDBSources[:matchedIdx], missingDBSources[matchedIdx+1:]...)
+			if err := r.syncModifiedSource(q, matched, diskFile); err != nil {
+				return err
+			}
 			if err := r.healRenamedSource(q, matched.ID, diskFile); err != nil {
 				return err
 			}
@@ -286,8 +299,11 @@ func (r *Reconciler) materializeNewLinks(q DBTX, absSource, absView string) erro
 			return err
 		}
 
-		destLinkPath := resolveCollision(categoryDir, filepath.Base(src.SourcePath))
-		if err := os.Symlink(src.SourcePath, destLinkPath); err != nil {
+		if info, err := os.Lstat(categoryDir); err != nil || !info.IsDir() {
+			return fmt.Errorf("unsafe category %s", categoryDir)
+		}
+		destLinkPath, err := ensureLink(categoryDir, src.SourcePath)
+		if err != nil {
 			return fmt.Errorf("failed to create symlink %s: %w", destLinkPath, err)
 		}
 
@@ -320,6 +336,11 @@ func (r *Reconciler) repointExistingLink(q DBTX, sourceID int64, newSourcePath s
 		return nil // Respect REMOVED_BY_USER
 	}
 
+	if info, err := os.Lstat(oldLinkPath); os.IsNotExist(err) || err == nil && info.Mode()&os.ModeSymlink == 0 {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	// 1. Remove the old symlink before resolving collisions
 	if err := os.Remove(oldLinkPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove old symlink %s: %w", oldLinkPath, err)
@@ -330,10 +351,10 @@ func (r *Reconciler) repointExistingLink(q DBTX, sourceID int64, newSourcePath s
 	if err := os.MkdirAll(linkDir, 0755); err != nil {
 		return err
 	}
-	newLinkPath := resolveCollision(linkDir, filepath.Base(newSourcePath))
+	newLinkPath, err := ensureLink(linkDir, newSourcePath)
 
 	// 3. Create the renamed symlink pointing to the new source path
-	if err := os.Symlink(newSourcePath, newLinkPath); err != nil {
+	if err != nil {
 		return fmt.Errorf("failed to create renamed symlink %s: %w", newLinkPath, err)
 	}
 
@@ -384,6 +405,9 @@ func (r *Reconciler) handleDeletedSource(q DBTX, deleted store.SourceRecord, mis
 	}
 
 	if backupID > 0 {
+		if err := transfer(q, deleted.ID, backupID); err != nil {
+			return err
+		}
 		// 1. Transfer ownership BEFORE deleting the old primary to prevent ON DELETE CASCADE
 		if _, err := q.Exec(
 			`UPDATE virtual_links SET source_file_id = ? WHERE id = ?`,
@@ -407,8 +431,10 @@ func (r *Reconciler) handleDeletedSource(q DBTX, deleted store.SourceRecord, mis
 	}
 
 	// No surviving backups exist: prune the symlink and delete the source record
-	if linkPath != "" {
-		_ = os.Remove(linkPath)
+	if target, err := os.Readlink(linkPath); err == nil && target == deleted.SourcePath && status == "ACTIVE" {
+		if err := os.Remove(linkPath); err != nil {
+			return err
+		}
 		fmt.Printf("[PRUNE] Source deleted, removed symlink: %s\n", filepath.Base(linkPath))
 	}
 	_, err = q.Exec(`DELETE FROM source_files WHERE id = ?`, deleted.ID)
@@ -530,6 +556,17 @@ func (r *Reconciler) syncModifiedSource(q DBTX, dbRec store.SourceRecord, diskFi
 		dbRec.MimeType != diskFile.MimeType ||
 		dbRec.ModTime != diskFile.ModTime
 
+	if contentChanged {
+		var backup int64
+		err := q.QueryRow("SELECT id FROM source_files WHERE source_dir=? AND sha256=? AND id<>? LIMIT 1", dbRec.SourceDir, dbRec.SHA256, dbRec.ID).Scan(&backup)
+		if err == nil {
+			if err = transfer(q, dbRec.ID, backup); err != nil {
+				return err
+			}
+		} else if err != sql.ErrNoRows {
+			return err
+		}
+	}
 	if !contentChanged && !metaChanged {
 		return nil
 	}
@@ -549,15 +586,21 @@ func (r *Reconciler) syncModifiedSource(q DBTX, dbRec store.SourceRecord, diskFi
 	return nil
 }
 
-func resolveCollision(dir, filename string) string {
+func ensureLink(dir, source string) (string, error) {
+	filename := filepath.Base(source)
 	ext := filepath.Ext(filename)
 	base := strings.TrimSuffix(filename, ext)
 	candidate := filepath.Join(dir, filename)
 
 	counter := 1
 	for {
-		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
-			return candidate
+		if target, err := os.Readlink(candidate); err == nil && target == source {
+			return candidate, nil
+		}
+		if err := os.Symlink(source, candidate); err == nil {
+			return candidate, nil
+		} else if !os.IsExist(err) {
+			return "", err
 		}
 		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, counter, ext))
 		counter++

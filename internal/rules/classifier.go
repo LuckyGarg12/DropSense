@@ -9,6 +9,8 @@ func Classify(path string, mimeType string) string {
 	ext := strings.ToLower(filepath.Ext(path))
 
 	switch ext {
+	case ".ppt", ".pptx", ".pdf":
+		return "Documents"
 	case ".dmg", ".exe", ".msi", ".deb", ".appimage", ".pkg":
 		return "Installers"
 	case ".zip", ".tar", ".gz", ".rar", ".7z", ".bz2":

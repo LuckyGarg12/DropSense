@@ -98,11 +98,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 			// If a new folder was created inside viewDir, start watching it too
 			if event.Has(fsnotify.Create) && d.isInsideView(event.Name) {
-				if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
-					_ = d.fsw.Add(event.Name)
+				if info, err := os.Lstat(event.Name); err == nil && info.IsDir() {
+					_ = d.watchViewTree()
 				}
 			}
 
+			if !d.shouldProcessEvent(event) {
+				continue
+			}
 			// Reset trailing-edge debounce timer
 			if !timer.Stop() && pending {
 				select {
